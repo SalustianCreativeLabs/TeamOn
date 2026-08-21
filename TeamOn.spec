@@ -23,6 +23,12 @@ exe = EXE(
     a.datas,
     [],
     name='TeamOn',
+    # Elevation is load-bearing, not hardening: UIPI discards input injected by
+    # a medium-integrity process whenever an elevated window owns the
+    # foreground, and SendInput still reports success. Without the
+    # requireAdministrator manifest this option generates, every pulse sent
+    # while an admin console has focus is dropped and presence goes idle.
+    uac_admin=True,
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

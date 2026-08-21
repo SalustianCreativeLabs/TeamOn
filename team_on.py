@@ -16,6 +16,10 @@ _SM_XVIRTUALSCREEN = 76
 _SM_YVIRTUALSCREEN = 77
 _SM_CXVIRTUALSCREEN = 78
 _SM_CYVIRTUALSCREEN = 79
+_PROCESS_QUERY_INFORMATION = 0x0400
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_TOKEN_QUERY = 0x0008
+_TOKEN_ELEVATION = 20
 
 
 class _MOUSEINPUT(ctypes.Structure):
@@ -52,6 +56,46 @@ _USER32.SendInput.argtypes = (
     ctypes.c_int,
 )
 _USER32.SendInput.restype = wintypes.UINT
+_USER32.GetForegroundWindow.argtypes = ()
+_USER32.GetForegroundWindow.restype = wintypes.HWND
+_USER32.GetWindowThreadProcessId.argtypes = (
+    wintypes.HWND,
+    ctypes.POINTER(wintypes.DWORD),
+)
+_USER32.GetWindowThreadProcessId.restype = wintypes.DWORD
+
+_KERNEL32 = ctypes.WinDLL("kernel32", use_last_error=True)
+_KERNEL32.OpenProcess.argtypes = (
+    wintypes.DWORD,
+    wintypes.BOOL,
+    wintypes.DWORD,
+)
+_KERNEL32.OpenProcess.restype = wintypes.HANDLE
+_KERNEL32.QueryFullProcessImageNameW.argtypes = (
+    wintypes.HANDLE,
+    wintypes.DWORD,
+    wintypes.LPWSTR,
+    ctypes.POINTER(wintypes.DWORD),
+)
+_KERNEL32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+_KERNEL32.CloseHandle.argtypes = (wintypes.HANDLE,)
+_KERNEL32.CloseHandle.restype = wintypes.BOOL
+
+_ADVAPI32 = ctypes.WinDLL("advapi32", use_last_error=True)
+_ADVAPI32.OpenProcessToken.argtypes = (
+    wintypes.HANDLE,
+    wintypes.DWORD,
+    ctypes.POINTER(wintypes.HANDLE),
+)
+_ADVAPI32.OpenProcessToken.restype = wintypes.BOOL
+_ADVAPI32.GetTokenInformation.argtypes = (
+    wintypes.HANDLE,
+    ctypes.c_int,
+    ctypes.c_void_p,
+    wintypes.DWORD,
+    ctypes.POINTER(wintypes.DWORD),
+)
+_ADVAPI32.GetTokenInformation.restype = wintypes.BOOL
 
 
 def create_diagnostic_logger(log_path=None):
@@ -140,6 +184,60 @@ def _send_absolute_mouse_move(x, y):
         if error_code:
             raise ctypes.WinError(error_code)
         raise OSError("SendInput failed")
+
+
+def _get_foreground_window_description():
+    # Diagnostic only, and the reason this app runs elevated: UIPI silently
+    # discards input injected by a medium-integrity process while an elevated
+    # window owns the foreground, and SendInput still reports success. The
+    # process name plus its elevation flag is the only thing that separates
+    # that case from a locked workstation or the UAC secure desktop.
+    hwnd = _USER32.GetForegroundWindow()
+    if not hwnd:
+        return "none"
+    pid = wintypes.DWORD()
+    _USER32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    # OpenProcessToken needs PROCESS_QUERY_INFORMATION; the LIMITED right is
+    # the one granted across integrity levels, and it only buys the name.
+    process = _KERNEL32.OpenProcess(
+        _PROCESS_QUERY_INFORMATION, False, pid.value
+    ) or _KERNEL32.OpenProcess(
+        _PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value
+    )
+    if not process:
+        return f"unavailable pid={pid.value} elevated=unavailable"
+    try:
+        name = "unavailable"
+        buffer = ctypes.create_unicode_buffer(1024)
+        size = wintypes.DWORD(len(buffer))
+        if _KERNEL32.QueryFullProcessImageNameW(
+            process, 0, buffer, ctypes.byref(size)
+        ):
+            name = Path(buffer.value).name
+
+        # A denial here is itself a hint: a medium-integrity process is not
+        # allowed to read the token of an elevated one.
+        elevated = "denied"
+        token = wintypes.HANDLE()
+        if _ADVAPI32.OpenProcessToken(
+            process, _TOKEN_QUERY, ctypes.byref(token)
+        ):
+            try:
+                elevation = wintypes.DWORD()
+                returned = wintypes.DWORD()
+                if _ADVAPI32.GetTokenInformation(
+                    token,
+                    _TOKEN_ELEVATION,
+                    ctypes.byref(elevation),
+                    ctypes.sizeof(elevation),
+                    ctypes.byref(returned),
+                ):
+                    elevated = bool(elevation.value)
+            finally:
+                _KERNEL32.CloseHandle(token)
+        return f"{name} pid={pid.value} elevated={elevated}"
+    finally:
+        _KERNEL32.CloseHandle(process)
 
 
 class PersistentMousePulse:
@@ -349,10 +447,15 @@ class TeamOnApp:
 
     def _on_pulse_error(self, error):
         self._pulse_has_error = True
+        try:
+            foreground = _get_foreground_window_description()
+        except Exception:
+            foreground = "unavailable"
         self._logger.error(
-            "Pulse failed; error_type=%s error=%s",
+            "Pulse failed; error_type=%s error=%s foreground=%s",
             type(error).__name__,
             error,
+            foreground,
         )
         if self._controller.enabled:
             self._icon.icon = self._error_icon

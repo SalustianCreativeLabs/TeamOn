@@ -4,6 +4,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 import team_on
 from team_on import KeepActiveController
@@ -354,6 +355,66 @@ class TrayStatusTests(unittest.TestCase):
 
         self.assertEqual("green", icon.icon)
         self.assertEqual("TeamOn - Enabled", icon.title)
+
+    def test_pulse_error_logs_which_window_held_focus(self):
+        # A pulse blocked by UIPI is indistinguishable from any other silent
+        # failure unless the log names the elevated foreground window.
+        errors = []
+        app = team_on.TeamOnApp.__new__(team_on.TeamOnApp)
+        app._icon = SimpleNamespace(icon=None, title="")
+        app._logger = SimpleNamespace(
+            error=lambda *args: errors.append(args),
+            info=lambda *args: None,
+        )
+        app._controller = SimpleNamespace(enabled=True)
+        app._active_icon = "green"
+        app._error_icon = "orange"
+        app._pulse_has_error = False
+
+        with mock.patch.object(
+            team_on,
+            "_get_foreground_window_description",
+            return_value="WindowsTerminal.exe pid=35640 elevated=True",
+        ):
+            app._on_pulse_error(OSError("cursor did not move"))
+
+        self.assertIn("WindowsTerminal.exe pid=35640 elevated=True", errors[0])
+
+    def test_pulse_error_reporting_survives_a_failing_foreground_lookup(self):
+        # The diagnostic must never be able to swallow the error report that
+        # turns the icon orange -- that report is the only user-visible signal.
+        errors = []
+        icon = SimpleNamespace(icon=None, title="")
+        app = team_on.TeamOnApp.__new__(team_on.TeamOnApp)
+        app._icon = icon
+        app._logger = SimpleNamespace(
+            error=lambda *args: errors.append(args),
+            info=lambda *args: None,
+        )
+        app._controller = SimpleNamespace(enabled=True)
+        app._active_icon = "green"
+        app._error_icon = "orange"
+        app._pulse_has_error = False
+
+        with mock.patch.object(
+            team_on,
+            "_get_foreground_window_description",
+            side_effect=OSError("access denied"),
+        ):
+            app._on_pulse_error(OSError("cursor did not move"))
+
+        self.assertEqual(1, len(errors))
+        self.assertEqual("orange", icon.icon)
+
+
+class BuildSpecTests(unittest.TestCase):
+    def test_exe_requests_elevation_so_uipi_cannot_swallow_pulses(self):
+        # Without a requireAdministrator manifest the packaged app runs at
+        # medium integrity, and every pulse sent while an elevated window has
+        # focus is discarded with no error -- the whole bug this guards.
+        spec = Path(__file__).with_name("TeamOn.spec").read_text(encoding="utf-8")
+
+        self.assertIn("uac_admin=True", spec)
 
 
 if __name__ == "__main__":
